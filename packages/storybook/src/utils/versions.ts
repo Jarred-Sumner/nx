@@ -1,5 +1,5 @@
 import { getDependencyVersionFromPackageJson, type Tree } from '@nx/devkit';
-import { coerce, major } from 'semver';
+import { coerce, intersects, major } from 'semver';
 import { join } from 'path';
 
 export const nxVersion = require(join('@nx/storybook', 'package.json')).version;
@@ -16,19 +16,24 @@ export const viteVersion = '^6.0.0';
 
 export const coreJsVersion = '^3.36.1';
 
+export const testRunnerVersion = '^0.24.0';
+
 type StorybookVersions = {
   storybookVersion: string;
+  // Each test runner major only peers a narrow window of storybook majors.
+  testRunnerVersion: string;
 };
 
 const latestVersions: StorybookVersions = {
   storybookVersion,
+  testRunnerVersion,
 };
 
 type CompatVersions = 8 | 9 | 10;
 const versionMap: Record<CompatVersions, StorybookVersions> = {
-  8: { storybookVersion: '^8.6.11' },
-  9: { storybookVersion: '^9.0.5' },
-  10: { storybookVersion: '^10.5.0' },
+  8: { storybookVersion: '^8.6.11', testRunnerVersion: '^0.21.0' },
+  9: { storybookVersion: '^9.0.5', testRunnerVersion: '^0.23.0' },
+  10: { storybookVersion: '^10.5.0', testRunnerVersion },
 };
 
 export function versions(tree: Tree): StorybookVersions {
@@ -36,9 +41,32 @@ export function versions(tree: Tree): StorybookVersions {
   if (installedStorybookMajor === undefined) {
     return latestVersions;
   }
-  return (
-    versionMap[installedStorybookMajor as CompatVersions] ?? latestVersions
-  );
+  const compat =
+    versionMap[installedStorybookMajor as CompatVersions] ?? latestVersions;
+
+  // The test runner only started declaring a storybook peer at 0.20, from ^8.2.
+  // Storybook 8.0 and 8.1 need the line before that.
+  if (
+    installedStorybookMajor === 8 &&
+    !storybookVersionIntersects(tree, '>=8.2.0')
+  ) {
+    return { ...compat, testRunnerVersion: '^0.17.0' };
+  }
+
+  return compat;
+}
+
+function storybookVersionIntersects(tree: Tree, range: string): boolean {
+  const installedVersion = getInstalledStorybookVersion(tree);
+  if (!installedVersion) {
+    return false;
+  }
+
+  try {
+    return intersects(installedVersion, range);
+  } catch {
+    return false;
+  }
 }
 
 export function storybookMajorVersion(tree?: Tree): number | undefined {

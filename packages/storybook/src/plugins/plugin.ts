@@ -25,6 +25,7 @@ import { getLockFileName } from '@nx/js';
 import type { StorybookConfig } from 'storybook/internal/types';
 import { query } from '@phenomnomnominal/tsquery';
 import { addBuildAndWatchDepsTargets } from '@nx/js/internal';
+import { findStorybookAndBuildTargetsAndCompiler } from '../utils/utilities';
 
 export interface StorybookPluginOptions {
   buildStorybookTargetName?: string;
@@ -45,6 +46,21 @@ export const createDependencies: CreateDependencies = () => {
 };
 
 const storybookConfigGlob = '**/.storybook/main.{js,ts,mjs,mts,cjs,cts}';
+
+// Frameworks the Vitest addon supports. `@storybook/sveltekit` uses the Vite
+// builder despite the name.
+const VITE_BUILDER_FRAMEWORKS = new Set([
+  '@storybook/angular-vite',
+  '@storybook/react-vite',
+  '@storybook/vue-vite',
+  '@storybook/vue3-vite',
+  '@storybook/svelte-vite',
+  '@storybook/sveltekit',
+  '@storybook/web-components-vite',
+  '@storybook/html-vite',
+  '@storybook/preact-vite',
+  '@storybook/nextjs-vite',
+]);
 
 export const createNodes: CreateNodes<StorybookPluginOptions> = [
   storybookConfigGlob,
@@ -135,7 +151,10 @@ async function createNodesInternal(
   projectRoot: string,
   hash: string
 ) {
-  const projectName = buildProjectName(projectRoot, context.workspaceRoot);
+  const { projectName, angularBuildTarget } = getProjectMetadata(
+    projectRoot,
+    context.workspaceRoot
+  );
 
   if (!targetsCache.has(hash)) {
     targetsCache.set(
@@ -146,6 +165,7 @@ async function createNodesInternal(
         options,
         context,
         projectName,
+        angularBuildTarget,
         pmc
       )
     );
@@ -169,6 +189,7 @@ async function buildStorybookTargets(
   options: StorybookPluginOptions,
   context: CreateNodesContext,
   projectName: string,
+  angularBuildTarget: string | undefined,
   pmc: ReturnType<typeof getPackageManagerCommand>
 ) {
   const buildOutputs = getOutputs();
@@ -191,23 +212,40 @@ async function buildStorybookTargets(
 
   const targets: Record<string, TargetConfiguration> = {};
 
+  // The addon is installed into the root package.json, so resolving it says
+  // nothing about this project. Its registration in the project's own config does.
+  const usesVitestAddon =
+    VITE_BUILDER_FRAMEWORKS.has(storybookFramework) &&
+    (await registersVitestAddon(configFilePath, context)) &&
+    isInstalled('@storybook/addon-vitest', context.workspaceRoot, projectRoot);
+  const hasTestRunner = isInstalled(
+    '@storybook/test-runner',
+    context.workspaceRoot,
+    projectRoot
+  );
+
   targets[options.buildStorybookTargetName] = buildTarget(
     namedInputs,
     buildOutputs,
     projectRoot,
     frameworkIsAngular,
     projectName,
-    configFilePath
+    angularBuildTarget,
+    configFilePath,
+    hasTestRunner
   );
 
   targets[options.serveStorybookTargetName] = serveTarget(
     projectRoot,
     frameworkIsAngular,
     projectName,
+    angularBuildTarget,
     configFilePath
   );
 
-  if (isStorybookTestRunnerInstalled()) {
+  if (usesVitestAddon) {
+    targets[options.testStorybookTargetName] = vitestTestTarget(projectRoot);
+  } else if (hasTestRunner) {
     targets[options.testStorybookTargetName] = testTarget(projectRoot);
   }
 
@@ -235,7 +273,9 @@ function buildTarget(
   projectRoot: string,
   frameworkIsAngular: boolean,
   projectName: string,
-  configFilePath: string
+  angularBuildTarget: string | undefined,
+  configFilePath: string,
+  hasTestRunner: boolean
 ) {
   let targetConfig: TargetConfiguration;
 
@@ -244,7 +284,7 @@ function buildTarget(
       executor: '@storybook/angular:build-storybook',
       options: {
         configDir: `${dirname(configFilePath)}`,
-        browserTarget: `${projectName}:build-storybook`,
+        browserTarget: `${projectName}:${angularBuildTarget ?? 'build-storybook'}`,
         compodoc: false,
         outputDir: joinPathFragments(projectRoot, 'storybook-static'),
       },
@@ -258,9 +298,7 @@ function buildTarget(
           externalDependencies: [
             'storybook',
             '@storybook/angular',
-            isStorybookTestRunnerInstalled()
-              ? '@storybook/test-runner'
-              : undefined,
+            hasTestRunner ? '@storybook/test-runner' : undefined,
           ].filter(Boolean),
         },
       ],
@@ -278,9 +316,7 @@ function buildTarget(
         {
           externalDependencies: [
             'storybook',
-            isStorybookTestRunnerInstalled()
-              ? '@storybook/test-runner'
-              : undefined,
+            hasTestRunner ? '@storybook/test-runner' : undefined,
           ].filter(Boolean),
         },
       ],
@@ -294,6 +330,7 @@ function serveTarget(
   projectRoot: string,
   frameworkIsAngular: boolean,
   projectName: string,
+  angularBuildTarget: string | undefined,
   configFilePath: string
 ) {
   if (frameworkIsAngular) {
@@ -302,7 +339,7 @@ function serveTarget(
       executor: '@storybook/angular:start-storybook',
       options: {
         configDir: `${dirname(configFilePath)}`,
-        browserTarget: `${projectName}:build-storybook`,
+        browserTarget: `${projectName}:${angularBuildTarget ?? 'build-storybook'}`,
         compodoc: false,
       },
     };
@@ -322,6 +359,26 @@ function testTarget(projectRoot: string) {
     inputs: [
       {
         externalDependencies: ['storybook', '@storybook/test-runner'],
+      },
+    ],
+  };
+
+  return targetConfig;
+}
+
+function vitestTestTarget(projectRoot: string) {
+  const targetConfig: TargetConfiguration = {
+    // `--passWithNoTests` so the target is green before any stories exist. It does
+    // not mask a missing `storybook` project: that is a startup error either way.
+    command: `vitest run --project=storybook --passWithNoTests`,
+    options: { cwd: projectRoot },
+    inputs: [
+      {
+        externalDependencies: [
+          'storybook',
+          '@storybook/addon-vitest',
+          'vitest',
+        ],
       },
     ],
   };
@@ -366,11 +423,13 @@ async function getStorybookFramework(
     'StringLiteral'
   )?.[0];
 
-  if (storybookConfigImportPackage?.getText() === `'@storybook/core-common'`) {
+  const frameworkPackage = stringLiteralValue(storybookConfigImportPackage);
+
+  if (frameworkPackage === '@storybook/core-common') {
     return parseFrameworkName(mainTsJs);
   }
 
-  return storybookConfigImportPackage?.getText();
+  return frameworkPackage;
 }
 
 function parseFrameworkName(mainTsJs: string) {
@@ -397,10 +456,17 @@ function parseFrameworkName(mainTsJs: string) {
       frameworkPropertyAssignment,
       'StringLiteral'
     )?.[0];
-    return storybookConfigImportPackage?.getText();
+    return stringLiteralValue(storybookConfigImportPackage);
   }
 
-  return query(namePropertyAssignment, `StringLiteral`)?.[0]?.getText();
+  return stringLiteralValue(
+    query(namePropertyAssignment, `StringLiteral`)?.[0]
+  );
+}
+
+function stringLiteralValue(node: { getText(): string } | undefined) {
+  const value = node?.getText();
+  return value?.slice(1, -1);
 }
 
 async function getStorybookFullyResolvedFramework(
@@ -479,28 +545,81 @@ function normalizeOptions(
   };
 }
 
-function buildProjectName(
+function getProjectMetadata(
   projectRoot: string,
   workspaceRoot: string
-): string | undefined {
+): { projectName: string | undefined; angularBuildTarget: string | undefined } {
   const packageJsonPath = join(workspaceRoot, projectRoot, 'package.json');
   const projectJsonPath = join(workspaceRoot, projectRoot, 'project.json');
-  let name: string;
+  let projectName: string;
+  let targets: Record<string, TargetConfiguration> = {};
   if (existsSync(projectJsonPath)) {
     const projectJson = parseJson(readFileSync(projectJsonPath, 'utf-8'));
-    name = projectJson.name;
+    projectName = projectJson.name;
+    targets = projectJson.targets ?? {};
   } else if (existsSync(packageJsonPath)) {
     const packageJson = parseJson(readFileSync(packageJsonPath, 'utf-8'));
-    name = packageJson.name;
+    projectName = packageJson.name;
+    targets = packageJson.nx?.targets ?? {};
   }
-  return name;
+
+  return {
+    projectName,
+    angularBuildTarget:
+      findStorybookAndBuildTargetsAndCompiler(targets).ngBuildTarget,
+  };
 }
 
-function isStorybookTestRunnerInstalled(): boolean {
+async function registersVitestAddon(
+  configFilePath: string,
+  context: CreateNodesContext
+): Promise<boolean> {
   try {
-    require.resolve('@storybook/test-runner');
+    const { addons } = await loadConfigFile<StorybookConfig>(
+      join(context.workspaceRoot, configFilePath)
+    );
+    return addons?.some(isVitestAddon) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+function isVitestAddon(addon: unknown): boolean {
+  const addonName =
+    typeof addon === 'string'
+      ? addon
+      : typeof addon === 'object' && addon !== null && 'name' in addon
+        ? addon.name
+        : undefined;
+
+  return (
+    typeof addonName === 'string' &&
+    normalizeAddonName(addonName) === '@storybook/addon-vitest'
+  );
+}
+
+function normalizeAddonName(addonName: string): string {
+  return addonName
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean)
+    .slice(-2)
+    .join('/');
+}
+
+// Resolved from the project first so a runner declared in the project's own
+// package.json counts, not just one hoisted to the workspace root.
+function isInstalled(
+  packageName: string,
+  workspaceRoot: string,
+  projectRoot: string
+): boolean {
+  try {
+    require.resolve(packageName, {
+      paths: [join(workspaceRoot, projectRoot), workspaceRoot],
+    });
     return true;
-  } catch (e) {
+  } catch {
     return false;
   }
 }
